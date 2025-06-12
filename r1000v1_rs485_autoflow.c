@@ -128,7 +128,7 @@ static int rs485_get_worker_index(int dev_num) {
 static void rs485_worker_oncomplete(struct work_struct* work) {
     struct rs485_worker_t* rs485_worker = container_of(work, struct rs485_worker_t, work.work);
     // Wait until data is sent out, then set DTR to low
-    if (rs485_worker->tty->ops->write_room(rs485_worker->tty) == 0) {
+    if (rs485_worker->tty->ops->chars_in_buffer(rs485_worker->tty) > 0) {
         schedule_delayed_work(&rs485_worker->work, usecs_to_jiffies(1));
         return;
     }
