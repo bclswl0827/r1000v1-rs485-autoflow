@@ -1,6 +1,8 @@
 #include <asm/io.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/kprobes.h>
+#include <linux/serial_core.h>
 #include <linux/slab.h>
 #include <linux/tty.h>
 #include <linux/workqueue.h>
@@ -127,19 +129,31 @@ static int rs485_get_worker_index(int dev_num) {
 
 static void rs485_worker_oncomplete(struct work_struct* work) {
     struct rs485_worker_t* rs485_worker = container_of(work, struct rs485_worker_t, work.work);
-    // Wait until data is sent out, then set DTR to low
-    if (rs485_worker->tty->ops->write_room(rs485_worker->tty) == 0) {
-        schedule_delayed_work(&rs485_worker->work, usecs_to_jiffies(1));
-        return;
+    struct tty_struct* tty = rs485_worker->tty;
+    struct uart_state* state = tty->driver_data;
+    struct uart_port* port = state ? state->uart_port : NULL;
+    int baudrate = tty_get_baud_rate(tty);
+    // One character (start + 8 data + stop) in microseconds
+    unsigned int char_us = baudrate > 0 ? (10 * 1000000) / baudrate : 1000;
+    unsigned long deadline = jiffies + msecs_to_jiffies(5000);
+
+    // Keep DE high until the tty buffer is drained AND the UART has shifted out
+    // the last stop bit. The previous check (write_room() == 0) tested for a FULL
+    // buffer, so DE was released after ~1 jiffy and truncated short frames.
+    while (time_before(jiffies, deadline)) {
+        bool busy = tty->ops->chars_in_buffer && tty->ops->chars_in_buffer(tty) > 0;
+        if (!busy && port && port->ops && port->ops->tx_empty) {
+            busy = !port->ops->tx_empty(port);
+        }
+        if (!busy) {
+            break;
+        }
+        usleep_range(char_us / 4 + 20, char_us / 2 + 50);
     }
 
-    // Wait for some time before setting DTR to low, delay is based on baudrate
-    // Each character takes (10 * 1000 / baudrate) milliseconds
-    // Plus 60ns for transceiver mode switch (mentionned in TPT7487 datasheet) 
-    int baudrate = tty_get_baud_rate(rs485_worker->tty);
-    msleep((10 * 1000) / baudrate);
-    ndelay(60);
-    rs485_dtr_set(rs485_worker->tty->index, false);
+    // Small guard for the transceiver (TPT7487) to finish the last bit
+    udelay(50);
+    rs485_dtr_set(tty->index, false);
     kfree(rs485_worker);
 }
 
@@ -148,9 +162,9 @@ static void hook_uart_write_onreturn(struct kprobe* p, struct pt_regs* regs, uns
     if (rs485_is_builtin_dev(tty)) {
         int dev_num = rs485_get_dev_num(tty);
         if (dev_num != -EINVAL) {
-            struct rs485_worker_t* rs485_worker = kmalloc(sizeof(*rs485_worker), GFP_KERNEL);
-            rs485_worker->tty = tty;
+            struct rs485_worker_t* rs485_worker = kmalloc(sizeof(*rs485_worker), GFP_ATOMIC);
             if (rs485_worker) {
+                rs485_worker->tty = tty;
                 INIT_DELAYED_WORK(&rs485_worker->work, rs485_worker_oncomplete);
                 int queue_index = rs485_get_worker_index(dev_num);
                 if (queue_index != -EINVAL) {
